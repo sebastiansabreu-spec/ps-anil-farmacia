@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+dist/
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Environment & Databases
+.env
+*.db
+*.sqlite3
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
