@@ -1,12 +1,14 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Pill, Download, Search, RefreshCw, Upload, X, CheckCircle2, FileSpreadsheet,
   Settings, Plus, Users, ShieldAlert, Building2, Trash2, UserCheck, BarChart3,
-  PieChart, TrendingUp, AlertTriangle, RotateCcw, Lock, LogOut, ShieldCheck, KeyRound, CalendarCheck
+  PieChart, TrendingUp, AlertTriangle, RotateCcw, Lock, LogOut, ShieldCheck, KeyRound, CalendarCheck,
+  Database, CloudUpload
 } from 'lucide-react';
 
 const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '' : 'http://localhost:8000');
 const STORAGE_KEY = 'pharmashift_persistent_state_v2';
+const MIGRATED_STORAGE_KEY = 'pharmashift_cloud_migrated_v1';
 const AUTH_STORAGE_KEY = 'pharmashift_auth_session_v1';
 
 const DEFAULT_PLANTONISTAS = [
@@ -178,6 +180,35 @@ function saveAuthSession(session) {
     else localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
   } catch (e) {
     console.warn('Erro ao salvar sessão:', e);
+  }
+}
+
+function inspectPendingLocalMigration() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) {
+      return { hasData: false, logsCount: 0, medicationsCount: 0, customUsersCount: 0, customPasswordsCount: 0, snapshot: null };
+    }
+    const parsed = JSON.parse(raw);
+    const logs = Array.isArray(parsed.logs) ? parsed.logs.filter((l) => l?.medication_name && l?.log_date) : [];
+    const medications = Array.isArray(parsed.medications) ? parsed.medications.filter((m) => m?.name) : [];
+    const defaultUsernames = new Set(DEFAULT_PLANTONISTAS.map((u) => u.username.toLowerCase()));
+    const users = Array.isArray(parsed.users) ? parsed.users.filter((u) => u?.username) : [];
+    const customUsers = users.filter((u) => !defaultUsernames.has((u.username || '').trim().toLowerCase()));
+    const customPasswords = parsed.customPasswords && typeof parsed.customPasswords === 'object' ? parsed.customPasswords : {};
+    const customPasswordsCount = Object.entries(customPasswords).filter(([, pwd]) => pwd && String(pwd).trim() !== '1234').length;
+
+    const hasData = logs.length > 0 || customUsers.length > 0 || customPasswordsCount > 0 || medications.length > 0;
+    return {
+      hasData,
+      logsCount: logs.length,
+      medicationsCount: medications.length,
+      customUsersCount: customUsers.length,
+      customPasswordsCount,
+      snapshot: parsed,
+    };
+  } catch {
+    return { hasData: false, logsCount: 0, medicationsCount: 0, customUsersCount: 0, customPasswordsCount: 0, snapshot: null };
   }
 }
 
@@ -495,6 +526,21 @@ export default function App() {
   const [passwordModalUser, setPasswordModalUser] = useState(null);
   const [modalNewPassword, setModalNewPassword] = useState('');
 
+  // Status do Banco Central na Nuvem (Neon PostgreSQL) e Migração Segura de Dados Locais
+  const [cloudStatus, setCloudStatus] = useState({
+    checked: false,
+    isPersistentDb: false,
+    storageMode: 'checking',
+    logsCount: 0,
+    medicationsCount: 0,
+    usersCount: 0,
+  });
+  const isPersistentDbRef = useRef(false);
+  const [pendingLocalData, setPendingLocalData] = useState(() => inspectPendingLocalMigration());
+  const [migratingLocal, setMigratingLocal] = useState(false);
+  const [migrationBannerMsg, setMigrationBannerMsg] = useState(null);
+  const [backupLoading, setBackupLoading] = useState(false);
+
   // Lista de opções de Plantonistas para o seletor na tela principal
   const plantonistaOptions = useMemo(() => {
     const active = (usersList || []).filter((u) => u.active !== false && u.username !== 'central');
@@ -518,56 +564,104 @@ export default function App() {
     setActiveOperator(val);
     const updatedDuty = { ...dutyByDate, [currentDateKey]: val };
     setDutyByDate(updatedDuty);
-    const snap = loadLocalSnapshot();
-    saveLocalSnapshot({ ...snap, dutyByDate: updatedDuty });
+    if (!isPersistentDbRef.current) {
+      const snap = loadLocalSnapshot();
+      saveLocalSnapshot({ ...snap, dutyByDate: updatedDuty });
+    }
   };
 
-  const fetchMonthlyMap = async (targetYear = year, targetMonth = month) => {
+  const checkCloudHealth = async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/health`);
+      if (!res.ok) throw new Error('Falha no health check');
+      const data = await res.json();
+      const isPersistent = Boolean(data.is_persistent_db || data.storage_mode === 'postgresql');
+      isPersistentDbRef.current = isPersistent;
+      setCloudStatus({
+        checked: true,
+        isPersistentDb: isPersistent,
+        storageMode: data.storage_mode || (isPersistent ? 'postgresql' : 'sqlite'),
+        logsCount: data.logs_count || 0,
+        medicationsCount: data.medications_count || 0,
+        usersCount: data.users_count || 0,
+      });
+      setPendingLocalData(inspectPendingLocalMigration());
+      return isPersistent;
+    } catch (err) {
+      console.error('Erro ao verificar status do banco:', err);
+      isPersistentDbRef.current = false;
+      setCloudStatus((prev) => ({
+        ...prev,
+        checked: true,
+        isPersistentDb: false,
+        storageMode: 'offline',
+      }));
+      return false;
+    }
+  };
+
+  const fetchMonthlyMap = async (targetYear = year, targetMonth = month, persistentOverride = null) => {
     setLoading(true);
     try {
+      const isCloud = persistentOverride !== null ? persistentOverride : isPersistentDbRef.current;
       const res = await fetch(`${API_URL}/api/monthly-map?year=${targetYear}&month=${targetMonth}`);
       const json = await res.json();
-      const { map: mergedMap, needsSync } = mergeServerMapWithLocalSnapshot(json, targetYear, targetMonth);
-      setMapData(mergedMap);
 
-      const snap = loadLocalSnapshot();
-      if (snap.lastYear !== targetYear || snap.lastMonth !== targetMonth) {
-        saveLocalSnapshot({ ...snap, lastYear: targetYear, lastMonth: targetMonth });
-      }
-
-      if (needsSync) {
-        fetch(`${API_URL}/api/sync-state`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            medications: snap.medications || [],
-            logs: snap.logs || [],
-            users: snap.users || [],
-            deleted_usernames: snap.deletedUsernames || [],
-            deleted_medications: snap.deletedMedicationNames || [],
-          }),
-        }).catch(() => {});
+      if (isCloud) {
+        // Modo Banco Central (Neon PostgreSQL): o servidor é a única fonte oficial
+        setMapData(json);
+      } else {
+        const { map: mergedMap } = mergeServerMapWithLocalSnapshot(json, targetYear, targetMonth);
+        setMapData(mergedMap);
+        const snap = loadLocalSnapshot();
+        if (snap.lastYear !== targetYear || snap.lastMonth !== targetMonth) {
+          saveLocalSnapshot({ ...snap, lastYear: targetYear, lastMonth: targetMonth });
+        }
       }
     } catch (err) {
       console.error('Erro ao conectar na API:', err);
-      const { map: fallbackMap } = mergeServerMapWithLocalSnapshot(
-        { year: targetYear, month: targetMonth, days_in_month: new Date(targetYear, targetMonth, 0).getDate(), medications: [] },
-        targetYear,
-        targetMonth
-      );
-      if (fallbackMap) setMapData(fallbackMap);
+      if (!isPersistentDbRef.current) {
+        const { map: fallbackMap } = mergeServerMapWithLocalSnapshot(
+          { year: targetYear, month: targetMonth, days_in_month: new Date(targetYear, targetMonth, 0).getDate(), medications: [] },
+          targetYear,
+          targetMonth
+        );
+        if (fallbackMap) setMapData(fallbackMap);
+      }
     } finally {
       setLoading(false);
     }
   };
 
-  const fetchSettingsData = async () => {
+  const fetchSettingsData = async (persistentOverride = null) => {
     try {
+      const isCloud = persistentOverride !== null ? persistentOverride : isPersistentDbRef.current;
       const [medsRes, usersRes, secRes] = await Promise.all([
         fetch(`${API_URL}/api/medications?include_inactive=true`),
         fetch(`${API_URL}/api/users`),
         fetch(`${API_URL}/api/sector`),
       ]);
+
+      if (isCloud) {
+        if (medsRes.ok) {
+          const serverMeds = await medsRes.json();
+          setAllMedications(serverMeds.sort((a, b) => a.name.localeCompare(b.name)));
+        }
+        if (usersRes.ok) {
+          const serverUsers = await usersRes.json();
+          setUsersList(serverUsers);
+          const centralU = serverUsers.find((u) => u.username === 'central');
+          const adminU = serverUsers.find((u) => u.username === 'admin');
+          if (centralU?.pin_code) setCentralNewPassword(centralU.pin_code);
+          if (adminU?.pin_code) setAdminNewPassword(adminU.pin_code);
+        }
+        if (secRes.ok) {
+          const s = await secRes.json();
+          if (s) setSectorInfo({ code: s.code, name: s.name });
+        }
+        return;
+      }
+
       const snap = loadLocalSnapshot();
       const deletedMedSet = new Set((snap.deletedMedicationNames || []).map((m) => m.trim().toUpperCase()));
 
@@ -609,12 +703,230 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchMonthlyMap(year, month);
-  }, [year, month]);
+    let active = true;
+    (async () => {
+      const isPersistent = await checkCloudHealth();
+      if (!active) return;
+      await Promise.all([
+        fetchMonthlyMap(year, month, isPersistent),
+        fetchSettingsData(isPersistent),
+      ]);
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
-    fetchSettingsData();
-  }, []);
+    if (!cloudStatus.checked) return;
+    fetchMonthlyMap(year, month, cloudStatus.isPersistentDb);
+  }, [year, month]);
+
+  // Atualiza automaticamente do banco central ao voltar para a aba em outros computadores
+  useEffect(() => {
+    const onFocus = () => {
+      if (isPersistentDbRef.current) {
+        fetchMonthlyMap(year, month, true);
+        fetchSettingsData(true);
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [year, month]);
+
+  const handleDownloadLocalBackup = () => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const blob = new Blob([raw], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `backup_local_farmacia_${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Erro ao baixar backup local:', err);
+    }
+  };
+
+  const handleMigrateLocalToCloud = async (mergeMode = 'safe') => {
+    const localInfo = inspectPendingLocalMigration();
+    if (!localInfo.hasData || !localInfo.snapshot) {
+      setPendingLocalData(localInfo);
+      return;
+    }
+    if (mergeMode === 'overwrite') {
+      const confirmed = window.confirm(
+        'No modo SOBRESCREVER, caso outro computador já tenha salvo algum valor para o mesmo medicamento no mesmo dia, os valores DESTE computador vão prevalecer. Deseja continuar?'
+      );
+      if (!confirmed) return;
+    }
+
+    setMigratingLocal(true);
+    setMigrationBannerMsg(null);
+    try {
+      const snap = localInfo.snapshot;
+      const customPwds = snap.customPasswords && typeof snap.customPasswords === 'object' ? snap.customPasswords : {};
+      const preparedUsers = (Array.isArray(snap.users) ? snap.users : []).map((u) => {
+        const uname = (u.username || '').trim().toLowerCase();
+        return {
+          name: u.name || uname,
+          username: uname,
+          role: u.role || 'Farmacêutico(a)',
+          crf_or_registration: u.crf_or_registration || null,
+          pin_code: customPwds[uname] || u.pin_code || '1234',
+          shift_default: u.shift_default || 'AMBOS',
+          active: u.active !== false,
+        };
+      });
+
+      const preparedMeds = (Array.isArray(snap.medications) ? snap.medications : [])
+        .filter((m) => m?.name)
+        .map((m) => ({
+          code: m.code || null,
+          name: m.name,
+          presentation: m.presentation || 'PADRONIZADO',
+          is_high_alert: Boolean(m.is_high_alert),
+          min_stock_alert: Number(m.min_stock_alert || 20),
+          active: m.active !== false,
+        }));
+
+      const preparedLogs = (Array.isArray(snap.logs) ? snap.logs : [])
+        .filter((l) => l?.medication_name && l?.log_date)
+        .map((l) => ({
+          medication_name: l.medication_name,
+          log_date: l.log_date,
+          sd_initial_balance: Number(l.sd_initial_balance || 0),
+          sd_dispensed: Number(l.sd_dispensed || 0),
+          sd_leftover: l.sd_leftover === '' || l.sd_leftover === undefined ? null : (l.sd_leftover === null ? null : Number(l.sd_leftover)),
+          sn_dispensed: Number(l.sn_dispensed || 0),
+          sn_leftover: l.sn_leftover === '' || l.sn_leftover === undefined ? null : (l.sn_leftover === null ? null : Number(l.sn_leftover)),
+          notes: l.notes || null,
+          updated_by: l.updated_by || 'Migração Local -> Nuvem',
+        }));
+
+      const res = await fetch(`${API_URL}/api/sync-state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          medications: preparedMeds,
+          logs: preparedLogs,
+          users: preparedUsers,
+          deleted_usernames: [],
+          deleted_medications: [],
+          merge_mode: mergeMode,
+          apply_deletions: false,
+        }),
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        throw new Error(result.detail || 'Erro ao enviar dados para o banco central.');
+      }
+
+      // Só limpa o cache local antigo DEPOIS de confirmado no Neon PostgreSQL!
+      localStorage.setItem(
+        MIGRATED_STORAGE_KEY,
+        JSON.stringify({ migratedAt: new Date().toISOString(), mergeMode, result })
+      );
+      localStorage.removeItem(STORAGE_KEY);
+      setPendingLocalData(inspectPendingLocalMigration());
+
+      const parts = [];
+      if (result.inserted_logs > 0) parts.push(`${result.inserted_logs} lançamentos novos gravados`);
+      if (result.updated_logs > 0) parts.push(`${result.updated_logs} lançamentos atualizados`);
+      if (result.skipped_existing_logs > 0) parts.push(`${result.skipped_existing_logs} já existentes preservados`);
+      if (result.added_medications > 0) parts.push(`${result.added_medications} medicamentos adicionados`);
+      if (result.added_users > 0) parts.push(`${result.added_users} plantonistas adicionados`);
+
+      setMigrationBannerMsg({
+        type: 'ok',
+        text: `Migração para o Banco Central Neon concluída! ${parts.length > 0 ? parts.join(' • ') : 'Todos os registros já estavam sincronizados.'}`,
+      });
+
+      await checkCloudHealth();
+      await Promise.all([
+        fetchMonthlyMap(year, month, true),
+        fetchSettingsData(true),
+      ]);
+    } catch (err) {
+      console.error('Erro na migração:', err);
+      setMigrationBannerMsg({
+        type: 'error',
+        text: `Não foi possível enviar os dados locais: ${err.message}. Seus dados locais foram mantidos intactos neste navegador.`,
+      });
+    } finally {
+      setMigratingLocal(false);
+    }
+  };
+
+  const handleDismissLocalMigration = () => {
+    const ok = window.confirm(
+      'Deseja descartar os dados antigos salvos localmente NESTE navegador e usar apenas o Banco Central Neon? Recomendamos baixar o Backup (.json) antes se ainda não enviou.'
+    );
+    if (!ok) return;
+    localStorage.setItem(MIGRATED_STORAGE_KEY, JSON.stringify({ dismissedAt: new Date().toISOString() }));
+    localStorage.removeItem(STORAGE_KEY);
+    setPendingLocalData(inspectPendingLocalMigration());
+  };
+
+  const handleDownloadCloudBackup = async () => {
+    setBackupLoading(true);
+    try {
+      const res = await fetch(`${API_URL}/api/full-state`);
+      if (!res.ok) throw new Error('Falha ao consultar o banco central');
+      const data = await res.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `backup_banco_central_farmacia_${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setSettingsMsg({ type: 'ok', text: `Backup completo do Banco Central exportado (${data.logs?.length || 0} lançamentos).` });
+    } catch (err) {
+      setSettingsMsg({ type: 'error', text: `Erro ao gerar backup: ${err.message}` });
+    } finally {
+      setBackupLoading(false);
+    }
+  };
+
+  const handleImportJsonBackup = async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (!f) return;
+    setBackupLoading(true);
+    setSettingsMsg(null);
+    try {
+      const text = await f.text();
+      const parsed = JSON.parse(text);
+      const res = await fetch(`${API_URL}/api/sync-state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          medications: Array.isArray(parsed.medications) ? parsed.medications : [],
+          logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+          users: Array.isArray(parsed.users) ? parsed.users : [],
+          deleted_usernames: [],
+          deleted_medications: [],
+          merge_mode: 'safe',
+          apply_deletions: false,
+        }),
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.detail || 'Erro ao restaurar backup JSON');
+      setSettingsMsg({
+        type: 'ok',
+        text: `Backup mesclado ao Banco Central! ${result.inserted_logs || 0} lançamentos novos inseridos (${result.skipped_existing_logs || 0} já existentes preservados).`,
+      });
+      await checkCloudHealth();
+      await Promise.all([fetchMonthlyMap(year, month, true), fetchSettingsData(true)]);
+    } catch (err) {
+      setSettingsMsg({ type: 'error', text: `Erro ao importar backup JSON: ${err.message}` });
+    } finally {
+      setBackupLoading(false);
+    }
+  };
 
   const filteredMedications = useMemo(() => {
     if (!mapData?.medications) return [];
@@ -716,7 +1028,7 @@ export default function App() {
       const snLeftVal = dayObj.sn_leftover === '' || dayObj.sn_leftover === null ? null : Number(dayObj.sn_leftover);
 
       const medRow = mapData?.medications?.find((m) => m.medication_id === medId);
-      if (medRow) {
+      if (!isPersistentDbRef.current && medRow) {
         const calc = computeShiftMetricsClient(sdInitVal, sdDispVal, sdLeftVal, snDispVal, snLeftVal);
         mergeIncomingSnapshot(
           {
@@ -743,11 +1055,12 @@ export default function App() {
         );
       }
 
-      await fetch(`${API_URL}/api/shift-log`, {
+      const res = await fetch(`${API_URL}/api/shift-log`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           medication_id: medId,
+          medication_name: medRow?.name || null,
           log_date: dateStr,
           sd_initial_balance: sdInitVal,
           sd_dispensed: sdDispVal,
@@ -757,7 +1070,17 @@ export default function App() {
           updated_by: selectedPlantonistaForDay,
         }),
       });
+      if (!res.ok && isPersistentDbRef.current) {
+        const errData = await res.json().catch(() => ({}));
+        window.alert(`Erro ao salvar no Banco Central: ${errData.detail || 'Verifique a conexão com a internet e tente novamente.'}`);
+        return;
+      }
       await fetchMonthlyMap(year, month);
+    } catch (err) {
+      console.error('Erro ao salvar lançamento:', err);
+      if (isPersistentDbRef.current) {
+        window.alert('Falha de rede ao salvar no Banco Central. Verifique a internet e tente novamente.');
+      }
     } finally {
       setSavingId(null);
     }
@@ -771,20 +1094,24 @@ export default function App() {
       return;
     }
 
-    const snap = loadLocalSnapshot();
-    const ymPrefix = `${year}-${String(month).padStart(2, '0')}-`;
-    const remainingLogs = onlyCurrentMonth
-      ? (snap.logs || []).filter((l) => !l.log_date?.startsWith(ymPrefix))
-      : [];
-    const removedLocal = (snap.logs || []).length - remainingLogs.length;
-    saveLocalSnapshot({ ...snap, logs: remainingLogs });
+    let removedLocal = 0;
+    if (!isPersistentDbRef.current) {
+      const snap = loadLocalSnapshot();
+      const ymPrefix = `${year}-${String(month).padStart(2, '0')}-`;
+      const remainingLogs = onlyCurrentMonth
+        ? (snap.logs || []).filter((l) => !l.log_date?.startsWith(ymPrefix))
+        : [];
+      removedLocal = (snap.logs || []).length - remainingLogs.length;
+      saveLocalSnapshot({ ...snap, logs: remainingLogs });
+    }
 
     const qs = onlyCurrentMonth ? `?year=${year}&month=${month}` : '';
     const res = await fetch(`${API_URL}/api/shift-logs${qs}`, { method: 'DELETE' });
     if (res.ok) {
       const data = await res.json();
       const countRemoved = Math.max(data.deleted_logs || 0, removedLocal);
-      setSettingsMsg({ type: 'ok', text: `Base zerada com sucesso! (${countRemoved} lançamentos removidos). Pronta para uso.` });
+      setSettingsMsg({ type: 'ok', text: `Base zerada com sucesso no Banco Central! (${countRemoved} lançamentos removidos).` });
+      await checkCloudHealth();
       await fetchMonthlyMap(year, month);
     }
   };
@@ -807,6 +1134,12 @@ export default function App() {
         }),
       });
       const data = await res.json();
+      if (!res.ok) {
+        if (isPersistentDbRef.current) {
+          setSettingsMsg({ type: 'error', text: data.detail || 'Não foi possível cadastrar o medicamento no Banco Central.' });
+          return;
+        }
+      }
       const savedMed = res.ok
         ? data
         : {
@@ -818,15 +1151,17 @@ export default function App() {
             min_stock_alert: Number(newMedMinAlert || 20),
             active: true,
           };
-      mergeIncomingSnapshot(
-        {
-          medications: [savedMed],
-          logs: [],
-          restoredMedicationNames: [cleanName],
-        },
-        year,
-        month
-      );
+      if (!isPersistentDbRef.current) {
+        mergeIncomingSnapshot(
+          {
+            medications: [savedMed],
+            logs: [],
+            restoredMedicationNames: [cleanName],
+          },
+          year,
+          month
+        );
+      }
       setNewMedName('');
       setNewMedCode('');
       setNewMedMav(false);
@@ -834,6 +1169,10 @@ export default function App() {
       await fetchSettingsData();
       await fetchMonthlyMap(year, month);
     } catch (err) {
+      if (isPersistentDbRef.current) {
+        setSettingsMsg({ type: 'error', text: 'Erro de conexão ao salvar medicamento no Banco Central.' });
+        return;
+      }
       const fallbackMed = {
         id: Date.now(),
         code: (newMedCode || '').trim().toUpperCase() || `MED-${allMedications.length + 1}`,
@@ -856,13 +1195,15 @@ export default function App() {
   const handleToggleMedicationField = async (med, patch) => {
     try {
       const updatedLocal = { ...med, ...patch };
-      mergeIncomingSnapshot({ medications: [updatedLocal], logs: [] }, year, month);
+      if (!isPersistentDbRef.current) {
+        mergeIncomingSnapshot({ medications: [updatedLocal], logs: [] }, year, month);
+      }
       setAllMedications((prev) => prev.map((m) => (m.name === med.name ? updatedLocal : m)));
       await fetch(`${API_URL}/api/medications/${med.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...patch, name: med.name }),
-      }).catch(() => {});
+      });
       await fetchSettingsData();
       await fetchMonthlyMap(year, month);
     } catch (err) {
@@ -875,21 +1216,24 @@ export default function App() {
     if (!window.confirm(`Deseja realmente excluir o medicamento "${cleanName}" do catálogo?`)) {
       return;
     }
-    const snap = loadLocalSnapshot();
-    const updatedDeletedMeds = Array.from(new Set([...(snap.deletedMedicationNames || []), cleanName]));
-    const updatedMeds = (snap.medications || []).filter((m) => (m.name || '').trim().toUpperCase() !== cleanName);
-    const updatedLogs = (snap.logs || []).filter((l) => (l.medication_name || '').trim().toUpperCase() !== cleanName);
-    saveLocalSnapshot({
-      ...snap,
-      medications: updatedMeds,
-      logs: updatedLogs,
-      deletedMedicationNames: updatedDeletedMeds,
-    });
+    if (!isPersistentDbRef.current) {
+      const snap = loadLocalSnapshot();
+      const updatedDeletedMeds = Array.from(new Set([...(snap.deletedMedicationNames || []), cleanName]));
+      const updatedMeds = (snap.medications || []).filter((m) => (m.name || '').trim().toUpperCase() !== cleanName);
+      const updatedLogs = (snap.logs || []).filter((l) => (l.medication_name || '').trim().toUpperCase() !== cleanName);
+      saveLocalSnapshot({
+        ...snap,
+        medications: updatedMeds,
+        logs: updatedLogs,
+        deletedMedicationNames: updatedDeletedMeds,
+      });
+    }
     setAllMedications((prev) => prev.filter((m) => (m.name || '').trim().toUpperCase() !== cleanName));
-    setSettingsMsg({ type: 'ok', text: `Medicamento "${cleanName}" excluído com sucesso!` });
     await fetch(`${API_URL}/api/medications/${encodeURIComponent(med.id || cleanName)}`, {
       method: 'DELETE',
     }).catch(() => {});
+    setSettingsMsg({ type: 'ok', text: `Medicamento "${cleanName}" excluído com sucesso!` });
+    await fetchSettingsData();
     await fetchMonthlyMap(year, month);
   };
 
@@ -922,17 +1266,23 @@ export default function App() {
         }),
       });
       const data = await res.json();
+      if (!res.ok && isPersistentDbRef.current) {
+        setSettingsMsg({ type: 'error', text: data.detail || 'Erro ao criar cadastro no Banco Central.' });
+        return;
+      }
       const savedUser = res.ok ? { ...data, pin_code: pwdToSave } : fallbackUser;
-      const merged = mergeIncomingSnapshot(
-        {
-          users: [savedUser],
-          restoredUsernames: [uname],
-          customPasswords: { [uname]: pwdToSave },
-        },
-        year,
-        month
-      );
-      setUsersList(merged.users);
+      if (!isPersistentDbRef.current) {
+        const merged = mergeIncomingSnapshot(
+          {
+            users: [savedUser],
+            restoredUsernames: [uname],
+            customPasswords: { [uname]: pwdToSave },
+          },
+          year,
+          month
+        );
+        setUsersList(merged.users);
+      }
       const label = `${savedUser.name} [${savedUser.shift_default || 'AMBOS'}]`;
       handleSelectPlantonista(label);
       setNewUserName('');
@@ -946,6 +1296,10 @@ export default function App() {
       });
       await fetchSettingsData();
     } catch (err) {
+      if (isPersistentDbRef.current) {
+        setSettingsMsg({ type: 'error', text: 'Erro de conexão ao criar cadastro no Banco Central.' });
+        return;
+      }
       const merged = mergeIncomingSnapshot(
         {
           users: [fallbackUser],
@@ -973,8 +1327,12 @@ export default function App() {
   const handleToggleUserActive = async (u) => {
     const uname = (u.username || '').trim().toLowerCase();
     const updatedUser = { ...u, active: !u.active };
-    const merged = mergeIncomingSnapshot({ users: [updatedUser] }, year, month);
-    setUsersList(merged.users);
+    if (!isPersistentDbRef.current) {
+      const merged = mergeIncomingSnapshot({ users: [updatedUser] }, year, month);
+      setUsersList(merged.users);
+    } else {
+      setUsersList((prev) => prev.map((item) => (item.username === u.username ? updatedUser : item)));
+    }
     await fetch(`${API_URL}/api/users/${encodeURIComponent(uname || u.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -995,21 +1353,26 @@ export default function App() {
     if (!window.confirm(`Deseja realmente excluir o cadastro de "${u.name}" (@${uname})?`)) {
       return;
     }
-    const snap = loadLocalSnapshot();
-    const updatedDeletedUsers = Array.from(new Set([...(snap.deletedUsernames || []), uname]));
-    const filtered = (snap.users || []).filter(
-      (item) => (item.username || '').trim().toLowerCase() !== uname && item.id !== u.id
-    );
-    saveLocalSnapshot({
-      ...snap,
-      users: filtered,
-      deletedUsernames: updatedDeletedUsers,
-    });
-    setUsersList(filtered);
-    setSettingsMsg({ type: 'ok', text: `Cadastro "${u.name}" (@${uname}) excluído com sucesso!` });
+    if (!isPersistentDbRef.current) {
+      const snap = loadLocalSnapshot();
+      const updatedDeletedUsers = Array.from(new Set([...(snap.deletedUsernames || []), uname]));
+      const filtered = (snap.users || []).filter(
+        (item) => (item.username || '').trim().toLowerCase() !== uname && item.id !== u.id
+      );
+      saveLocalSnapshot({
+        ...snap,
+        users: filtered,
+        deletedUsernames: updatedDeletedUsers,
+      });
+      setUsersList(filtered);
+    } else {
+      setUsersList((prev) => prev.filter((item) => (item.username || '').trim().toLowerCase() !== uname && item.id !== u.id));
+    }
     await fetch(`${API_URL}/api/users/${encodeURIComponent(uname || u.id)}`, {
       method: 'DELETE',
     }).catch(() => {});
+    setSettingsMsg({ type: 'ok', text: `Cadastro "${u.name}" (@${uname}) excluído com sucesso!` });
+    await fetchSettingsData();
   };
 
   const handleSavePasswordForUser = async (uname, rawNewPwd, displayName, role) => {
@@ -1019,6 +1382,39 @@ export default function App() {
       setSettingsMsg({ type: 'error', text: 'Digite uma nova senha válida antes de salvar.' });
       return;
     }
+
+    if (isPersistentDbRef.current) {
+      try {
+        const res = await fetch(`${API_URL}/api/users/password`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: cleanUname,
+            new_password: cleanPwd,
+            name: displayName,
+            role,
+          }),
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          setSettingsMsg({ type: 'error', text: errData.detail || 'Erro ao atualizar senha no Banco Central.' });
+          return;
+        }
+        if (cleanUname === 'central') setCentralNewPassword(cleanPwd);
+        if (cleanUname === 'admin') setAdminNewPassword(cleanPwd);
+        setPasswordModalUser(null);
+        setModalNewPassword('');
+        setSettingsMsg({
+          type: 'ok',
+          text: `Senha do usuário @${cleanUname} (${displayName || cleanUname}) atualizada no Banco Central para "${cleanPwd}"!`,
+        });
+        await fetchSettingsData(true);
+      } catch {
+        setSettingsMsg({ type: 'error', text: 'Erro de rede ao salvar senha no Banco Central.' });
+      }
+      return;
+    }
+
     const snap = loadLocalSnapshot();
     const updatedCustomPasswords = { ...(snap.customPasswords || {}), [cleanUname]: cleanPwd };
     const existingList = snap.users || DEFAULT_PLANTONISTAS;
@@ -1079,6 +1475,35 @@ export default function App() {
       loginMode === 'admin' ? 'Administrador (Coordenação)' : loginSelectedPlantonista;
 
     try {
+      if (isPersistentDbRef.current) {
+        // Modo Banco Central: valida sempre no Neon PostgreSQL (compartilhado entre todos os PCs)
+        const res = await fetch(`${API_URL}/api/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: uname, password: pwd }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          const sessionObj = {
+            mode: loginMode,
+            username: data.user.username,
+            role: loginMode === 'admin' ? 'Admin' : 'Central',
+            name: data.user.name,
+            plantonista: chosenPlantonista,
+            loggedAt: new Date().toISOString(),
+          };
+          setAuthUser(sessionObj);
+          saveAuthSession(sessionObj);
+          setLoginPassword('');
+          if (loginMode !== 'admin' && activeTab === 'settings') {
+            setActiveTab('dashboard');
+          }
+          return;
+        }
+        setLoginError(data.detail || 'Senha / PIN incorreto.');
+        return;
+      }
+
       const snap = loadLocalSnapshot();
       const localMatch = (snap.users || usersList || DEFAULT_PLANTONISTAS).find(
         (u) => u.username?.toLowerCase() === uname && u.active !== false
@@ -1131,7 +1556,7 @@ export default function App() {
       }
       setLoginError('Senha / PIN incorreto.');
     } catch {
-      setLoginError('Senha incorreta.');
+      setLoginError('Falha ao conectar ao servidor. Verifique a conexão.');
     } finally {
       setLoginLoading(false);
     }
@@ -1217,7 +1642,7 @@ export default function App() {
       const targetY = json.recommended_year || uploadYear;
       const targetM = json.recommended_month || uploadMonth;
 
-      if (json.state_snapshot) {
+      if (!isPersistentDbRef.current && json.state_snapshot) {
         mergeIncomingSnapshot(json.state_snapshot, targetY, targetM);
       }
 
@@ -1225,6 +1650,7 @@ export default function App() {
       setUploadMonth(targetM);
       setYear(targetY);
       setMonth(targetM);
+      await checkCloudHealth();
       await fetchMonthlyMap(targetY, targetM);
       await fetchSettingsData();
     } catch (err) {
@@ -1237,7 +1663,63 @@ export default function App() {
 
   if (!authUser) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-slate-50 via-emerald-50/40 to-sky-50/50 flex items-center justify-center p-4 text-slate-800">
+      <div className="min-h-screen bg-gradient-to-br from-slate-50 via-emerald-50/40 to-sky-50/50 flex flex-col items-center justify-center p-4 gap-4 text-slate-800">
+        {cloudStatus.isPersistentDb && pendingLocalData.hasData && (
+          <div className="max-w-md w-full bg-amber-50 border border-amber-300 rounded-2xl p-4 shadow-md space-y-2.5">
+            <div className="flex items-start gap-2.5">
+              <CloudUpload className="w-5 h-5 text-amber-700 shrink-0 mt-0.5"/>
+              <div className="text-xs text-amber-900 space-y-1">
+                <p className="font-bold text-sm text-amber-950">
+                  Dados salvos localmente neste computador encontrados!
+                </p>
+                <p>
+                  Encontramos <strong>{pendingLocalData.logsCount}</strong> lançamentos
+                  {pendingLocalData.customUsersCount > 0 ? `, ${pendingLocalData.customUsersCount} plantonistas` : ''}
+                  {pendingLocalData.customPasswordsCount > 0 ? ` e ${pendingLocalData.customPasswordsCount} senha(s) personalizada(s)` : ''} salvos apenas neste navegador.
+                </p>
+                <p className="text-[11px] text-amber-800">
+                  Clique abaixo para enviar tudo com segurança para o <strong>Banco Central na Nuvem (Neon)</strong> sem apagar dados de outros computadores.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                disabled={migratingLocal}
+                onClick={() => handleMigrateLocalToCloud('safe')}
+                className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3 py-2 rounded-xl text-xs font-bold shadow-sm transition"
+              >
+                <CloudUpload className="w-4 h-4"/>
+                {migratingLocal ? 'Enviando...' : 'Enviar para o Banco Central'}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadLocalBackup}
+                className="flex items-center gap-1 bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 px-3 py-2 rounded-xl text-xs font-bold transition"
+                title="Baixar cópia de segurança em arquivo JSON antes de enviar"
+              >
+                <Download className="w-3.5 h-3.5"/>
+                Backup
+              </button>
+            </div>
+          </div>
+        )}
+
+        {migrationBannerMsg && (
+          <div
+            className={`max-w-md w-full p-3.5 rounded-2xl border text-xs font-medium flex items-start justify-between gap-2 shadow-sm ${
+              migrationBannerMsg.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : 'bg-rose-50 border-rose-300 text-rose-900'
+            }`}
+          >
+            <span>{migrationBannerMsg.text}</span>
+            <button type="button" onClick={() => setMigrationBannerMsg(null)} className="opacity-60 hover:opacity-100">
+              <X className="w-4 h-4"/>
+            </button>
+          </div>
+        )}
+
         <div className="bg-white border border-slate-200 rounded-3xl shadow-xl max-w-md w-full p-7 space-y-6">
           <div className="text-center space-y-2">
             <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center mx-auto shadow-sm">
@@ -1249,6 +1731,22 @@ export default function App() {
             <p className="text-xs text-slate-500">
               {sectorInfo.name} • Código: <span className="font-semibold text-slate-700">{sectorInfo.code}</span>
             </p>
+            {cloudStatus.checked && (
+              <div className="pt-1 flex justify-center">
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                    cloudStatus.isPersistentDb
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  <Database className="w-3.5 h-3.5"/>
+                  {cloudStatus.isPersistentDb
+                    ? 'Banco Central na Nuvem Conectado (Neon)'
+                    : 'Modo Local (Sem Banco Central)'}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3 p-1.5 bg-slate-100 rounded-2xl border border-slate-200">
@@ -1403,6 +1901,23 @@ export default function App() {
               >
                 {authUser.role === 'Admin' ? '🛡️ Administrador' : '🏥 Acesso Central'}
               </span>
+              {cloudStatus.checked && (
+                <span
+                  title={
+                    cloudStatus.isPersistentDb
+                      ? 'Todos os computadores compartilham o mesmo Banco Central PostgreSQL (Neon) em tempo real.'
+                      : 'Armazenamento local ativo. Configure DATABASE_URL na Vercel para sincronizar entre computadores.'
+                  }
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                    cloudStatus.isPersistentDb
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                      : 'bg-amber-50 text-amber-800 border-amber-300'
+                  }`}
+                >
+                  <Database className="w-3 h-3"/>
+                  {cloudStatus.isPersistentDb ? 'Banco Central (Nuvem)' : 'Modo Local'}
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
               Setor: <span className="font-semibold text-slate-700">{sectorInfo.code}</span> • Identificação ativa: <span className="font-bold text-emerald-700">{selectedPlantonistaForDay}</span>
@@ -1436,6 +1951,20 @@ export default function App() {
               </option>
             ))}
           </select>
+
+          <button
+            type="button"
+            onClick={() => {
+              checkCloudHealth();
+              fetchMonthlyMap(year, month);
+              fetchSettingsData();
+            }}
+            title="Sincronizar e buscar últimos dados salvos no Banco Central"
+            className="flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 px-3 py-2 rounded-lg text-xs font-bold transition shadow-sm"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-emerald-600' : ''}`}/>
+            Atualizar
+          </button>
 
           <button
             onClick={() => {
@@ -1688,6 +2217,93 @@ export default function App() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {cloudStatus.isPersistentDb && pendingLocalData.hasData && (
+        <div className="px-6 pt-4">
+          <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3 max-w-3xl">
+              <div className="p-2 rounded-xl bg-amber-100 text-amber-800 shrink-0 mt-0.5">
+                <CloudUpload className="w-5 h-5"/>
+              </div>
+              <div className="text-xs text-amber-900 space-y-1">
+                <h3 className="text-sm font-bold text-amber-950">
+                  Migração Segura Disponível: este computador possui dados locais ainda não enviados ao Banco Central
+                </h3>
+                <p>
+                  Foram encontrados <strong>{pendingLocalData.logsCount}</strong> lançamentos de plantão
+                  {pendingLocalData.medicationsCount > 0 ? `, ${pendingLocalData.medicationsCount} itens de catálogo` : ''}
+                  {pendingLocalData.customUsersCount > 0 ? ` e ${pendingLocalData.customUsersCount} plantonistas` : ''} salvos apenas neste navegador.
+                  Clique em <strong>Enviar e Mesclar (Seguro)</strong> para unificar tudo no banco geral <strong>Neon PostgreSQL</strong> sem perder o que outros computadores já enviaram.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={migratingLocal}
+                onClick={() => handleMigrateLocalToCloud('safe')}
+                className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-xs font-bold shadow-sm transition"
+              >
+                <CloudUpload className="w-4 h-4"/>
+                {migratingLocal ? 'Enviando...' : 'Enviar e Mesclar (Seguro)'}
+              </button>
+              <button
+                type="button"
+                disabled={migratingLocal}
+                onClick={() => handleMigrateLocalToCloud('overwrite')}
+                title="Use apenas se este computador for a versão principal e quiser substituir datas em conflito"
+                className="flex items-center gap-1.5 bg-amber-100 hover:bg-amber-200 border border-amber-400 text-amber-950 px-3 py-2 rounded-xl text-xs font-bold transition"
+              >
+                Enviar Sobrescrevendo Conflitos
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadLocalBackup}
+                className="flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-amber-300 text-amber-900 px-3 py-2 rounded-xl text-xs font-bold transition"
+              >
+                <Download className="w-3.5 h-3.5"/>
+                Baixar Backup (.json)
+              </button>
+              <button
+                type="button"
+                onClick={handleDismissLocalMigration}
+                title="Descartar cache antigo deste navegador"
+                className="text-amber-700 hover:text-rose-700 px-2 py-2 text-xs font-semibold"
+              >
+                Descartar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {migrationBannerMsg && (
+        <div className="px-6 pt-3">
+          <div
+            className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 ${
+              migrationBannerMsg.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : 'bg-rose-50 border-rose-300 text-rose-900'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {migrationBannerMsg.type === 'ok' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0"/>
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0"/>
+              )}
+              <span>{migrationBannerMsg.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMigrationBannerMsg(null)}
+              className="opacity-70 hover:opacity-100"
+            >
+              <X className="w-4 h-4"/>
+            </button>
           </div>
         </div>
       )}
@@ -2788,6 +3404,71 @@ export default function App() {
                       <Trash2 className="w-4 h-4"/>
                       Zerar Todos os Lançamentos
                     </button>
+                  </div>
+                </div>
+
+                <div className="md:col-span-2 bg-white border border-emerald-200 rounded-2xl p-6 shadow-sm space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                    <div className="flex items-center gap-2">
+                      <Database className="w-5 h-5 text-emerald-600"/>
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900">
+                          Banco de Dados Central na Nuvem (Neon PostgreSQL) & Backup
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Compartilhamento em tempo real entre todos os computadores da farmácia
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                        cloudStatus.isPersistentDb
+                          ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                          : 'bg-amber-50 border-amber-300 text-amber-800'
+                      }`}
+                    >
+                      {cloudStatus.isPersistentDb
+                        ? 'Conectado: PostgreSQL Neon'
+                        : `Modo Atual: ${cloudStatus.storageMode}`}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                      <span className="text-slate-500">Medicamentos no Banco</span>
+                      <p className="text-lg font-bold text-slate-900 mt-0.5">{cloudStatus.medicationsCount}</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                      <span className="text-slate-500">Lançamentos Salvos (Total)</span>
+                      <p className="text-lg font-bold text-emerald-700 mt-0.5">{cloudStatus.logsCount}</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                      <span className="text-slate-500">Acessos / Plantonistas</span>
+                      <p className="text-lg font-bold text-slate-900 mt-0.5">{cloudStatus.usersCount}</p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      disabled={backupLoading}
+                      onClick={handleDownloadCloudBackup}
+                      className="flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm transition"
+                    >
+                      <Download className="w-4 h-4"/>
+                      {backupLoading ? 'Processando...' : 'Exportar Backup Completo (.json)'}
+                    </button>
+
+                    <label className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-800 text-xs font-bold cursor-pointer transition">
+                      <Upload className="w-4 h-4"/>
+                      Restaurar / Mesclar Backup (.json)
+                      <input
+                        type="file"
+                        accept=".json"
+                        onChange={handleImportJsonBackup}
+                        className="hidden"
+                      />
+                    </label>
                   </div>
                 </div>
               </div>

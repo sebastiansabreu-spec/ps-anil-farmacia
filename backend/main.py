@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import create_engine, Column, String, Integer, Boolean, Date, Text, ForeignKey, DateTime, UniqueConstraint
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
+from sqlalchemy.pool import NullPool
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment
 from dotenv import load_dotenv
@@ -18,12 +19,37 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DEFAULT_SQLITE_URL = "sqlite:////tmp/pharmashift_cloud.db" if os.getenv("VERCEL") else "sqlite:///./pharmashift_local.db"
-DATABASE_URL = os.getenv("DATABASE_URL", DEFAULT_SQLITE_URL)
+RAW_DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_URL")
+    or os.getenv("DATABASE_URL_UNPOOLED")
+    or os.getenv("POSTGRES_URL_NON_POOLING")
+    or DEFAULT_SQLITE_URL
+)
+DATABASE_URL = RAW_DATABASE_URL.strip()
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+IS_PERSISTENT_DB = DATABASE_URL.startswith("postgresql")
+
+if DATABASE_URL.startswith("sqlite"):
+    engine = create_engine(
+        DATABASE_URL,
+        connect_args={"check_same_thread": False},
+        pool_pre_ping=True,
+    )
+elif os.getenv("VERCEL"):
+    engine = create_engine(
+        DATABASE_URL,
+        poolclass=NullPool,
+        pool_pre_ping=True,
+    )
+else:
+    engine = create_engine(
+        DATABASE_URL,
+        pool_pre_ping=True,
+        pool_recycle=300,
+    )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -257,7 +283,8 @@ def get_db():
         db.close()
 
 class ShiftUpsertPayload(BaseModel):
-    medication_id: int
+    medication_id: Optional[int] = None
+    medication_name: Optional[str] = None
     log_date: date
     sd_initial_balance: int = 0
     sd_dispensed: int = 0
@@ -339,6 +366,8 @@ class SyncStatePayload(BaseModel):
     users: list[SyncUserItem] = []
     deleted_usernames: list[str] = []
     deleted_medications: list[str] = []
+    merge_mode: str = "safe"  # "safe" (preserva existentes) | "overwrite" (sobrescreve conflitos)
+    apply_deletions: bool = False
 
 class PasswordChangePayload(BaseModel):
     username: str
@@ -475,9 +504,12 @@ def authenticate_user(payload: LoginPayload, db: Session = Depends(get_db)):
 def health_check(db: Session = Depends(get_db)):
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "2.1.0",
+        "storage_mode": "postgresql" if IS_PERSISTENT_DB else "sqlite",
+        "is_persistent_db": IS_PERSISTENT_DB,
         "medications_count": db.query(Medication).count(),
-        "logs_count": db.query(DailyShiftLog).count()
+        "logs_count": db.query(DailyShiftLog).count(),
+        "users_count": db.query(UserAccess).count(),
     }
 
 @app.get("/api/medications")
@@ -860,7 +892,9 @@ def sync_full_state(payload: SyncStatePayload, db: Session = Depends(get_db)):
         db.add(sector)
         db.flush()
 
+    is_overwrite = (payload.merge_mode or "safe").strip().lower() == "overwrite"
     existing_meds = {m.name.strip().upper(): m for m in db.query(Medication).all()}
+    added_meds = 0
     for idx, m_item in enumerate(payload.medications):
         clean_name = " ".join(m_item.name.strip().upper().split())
         if not clean_name:
@@ -881,19 +915,27 @@ def sync_full_state(payload: SyncStatePayload, db: Session = Depends(get_db)):
             db.add(med_obj)
             db.flush()
             existing_meds[clean_name] = med_obj
+            added_meds += 1
 
     existing_logs_map = {
         (l.sector_id, l.medication_id, l.log_date): l
         for l in db.query(DailyShiftLog).all()
     }
-    synced_count = 0
+    inserted_logs = 0
+    updated_logs = 0
+    skipped_existing_logs = 0
     for l_item in payload.logs:
         clean_name = " ".join(l_item.medication_name.strip().upper().split())
+        if not clean_name:
+            continue
         med_obj = existing_meds.get(clean_name)
         if not med_obj:
             pres, is_mav = categorize_medication(clean_name)
+            code_val = f"MED-{len(existing_meds) + 1:03d}"
+            if db.query(Medication).filter_by(code=code_val).first():
+                code_val = f"MED-{len(existing_meds) + 1:03d}-{int(datetime.utcnow().timestamp()) % 1000}"
             med_obj = Medication(
-                code=f"MED-{len(existing_meds) + 1:03d}",
+                code=code_val,
                 name=clean_name,
                 presentation=pres,
                 is_high_alert=is_mav,
@@ -902,6 +944,7 @@ def sync_full_state(payload: SyncStatePayload, db: Session = Depends(get_db)):
             db.add(med_obj)
             db.flush()
             existing_meds[clean_name] = med_obj
+            added_meds += 1
 
         calc = compute_shift_metrics(
             l_item.sd_initial_balance,
@@ -913,16 +956,20 @@ def sync_full_state(payload: SyncStatePayload, db: Session = Depends(get_db)):
         key = (sector.id, med_obj.id, l_item.log_date)
         existing_log = existing_logs_map.get(key)
         if existing_log:
-            existing_log.sd_initial_balance = l_item.sd_initial_balance
-            existing_log.sd_dispensed = l_item.sd_dispensed
-            existing_log.sd_leftover = l_item.sd_leftover
-            existing_log.sn_dispensed = l_item.sn_dispensed
-            existing_log.sn_leftover = l_item.sn_leftover
-            existing_log.excel_formula_used = calc["excel_formula_used"]
-            existing_log.real_total_used = calc["real_total_used"]
-            existing_log.has_discrepancy = calc["has_discrepancy"]
-            existing_log.discrepancy_reason = calc["discrepancy_reason"]
-            existing_log.updated_by = l_item.updated_by
+            if is_overwrite:
+                existing_log.sd_initial_balance = l_item.sd_initial_balance
+                existing_log.sd_dispensed = l_item.sd_dispensed
+                existing_log.sd_leftover = l_item.sd_leftover
+                existing_log.sn_dispensed = l_item.sn_dispensed
+                existing_log.sn_leftover = l_item.sn_leftover
+                existing_log.excel_formula_used = calc["excel_formula_used"]
+                existing_log.real_total_used = calc["real_total_used"]
+                existing_log.has_discrepancy = calc["has_discrepancy"]
+                existing_log.discrepancy_reason = calc["discrepancy_reason"]
+                existing_log.updated_by = l_item.updated_by
+                updated_logs += 1
+            else:
+                skipped_existing_logs += 1
         else:
             new_log = DailyShiftLog(
                 sector_id=sector.id,
@@ -941,51 +988,68 @@ def sync_full_state(payload: SyncStatePayload, db: Session = Depends(get_db)):
             )
             db.add(new_log)
             existing_logs_map[key] = new_log
-        synced_count += 1
+            inserted_logs += 1
 
     existing_users = {u.username.strip().lower(): u for u in db.query(UserAccess).all()}
     deleted_u_set = {u.strip().lower() for u in (payload.deleted_usernames or []) if u}
-    for del_uname in deleted_u_set:
-        if del_uname in existing_users and del_uname not in ["admin", "central"]:
-            db.delete(existing_users[del_uname])
-            del existing_users[del_uname]
+    if payload.apply_deletions:
+        for del_uname in deleted_u_set:
+            if del_uname in existing_users and del_uname not in ["admin", "central"]:
+                db.delete(existing_users[del_uname])
+                del existing_users[del_uname]
 
+    added_users = 0
     for u_item in payload.users:
         uname = u_item.username.strip().lower()
-        if not uname or uname in deleted_u_set:
+        if not uname or (payload.apply_deletions and uname in deleted_u_set):
             continue
         u_obj = existing_users.get(uname)
+        incoming_pin = (u_item.pin_code or "1234").strip() or "1234"
         if u_obj:
-            u_obj.name = u_item.name.strip()
-            u_obj.role = u_item.role
-            u_obj.crf_or_registration = u_item.crf_or_registration
-            u_obj.pin_code = u_item.pin_code or "1234"
-            u_obj.shift_default = u_item.shift_default or "AMBOS"
-            u_obj.active = bool(u_item.active)
+            if is_overwrite:
+                u_obj.name = u_item.name.strip()
+                u_obj.role = u_item.role
+                u_obj.crf_or_registration = u_item.crf_or_registration
+                u_obj.pin_code = incoming_pin
+                u_obj.shift_default = u_item.shift_default or "AMBOS"
+                u_obj.active = bool(u_item.active)
+            elif (u_obj.pin_code == "1234") and (incoming_pin != "1234"):
+                u_obj.pin_code = incoming_pin
         else:
             u_obj = UserAccess(
                 name=u_item.name.strip(),
                 username=uname,
                 role=u_item.role,
                 crf_or_registration=u_item.crf_or_registration,
-                pin_code=u_item.pin_code or "1234",
+                pin_code=incoming_pin,
                 shift_default=u_item.shift_default or "AMBOS",
                 active=bool(u_item.active),
             )
             db.add(u_obj)
             db.flush()
             existing_users[uname] = u_obj
+            added_users += 1
 
-    deleted_m_set = {" ".join(m.strip().upper().split()) for m in (payload.deleted_medications or []) if m}
-    for del_med_name in deleted_m_set:
-        m_del = existing_meds.get(del_med_name)
-        if m_del:
-            db.query(DailyShiftLog).filter_by(medication_id=m_del.id).delete(synchronize_session=False)
-            db.delete(m_del)
-            del existing_meds[del_med_name]
+    if payload.apply_deletions:
+        deleted_m_set = {" ".join(m.strip().upper().split()) for m in (payload.deleted_medications or []) if m}
+        for del_med_name in deleted_m_set:
+            m_del = existing_meds.get(del_med_name)
+            if m_del:
+                db.query(DailyShiftLog).filter_by(medication_id=m_del.id).delete(synchronize_session=False)
+                db.delete(m_del)
+                del existing_meds[del_med_name]
 
     db.commit()
-    return {"status": "synced", "synced_logs": synced_count}
+    return {
+        "status": "synced",
+        "storage_mode": "postgresql" if IS_PERSISTENT_DB else "sqlite",
+        "synced_logs": inserted_logs + updated_logs,
+        "inserted_logs": inserted_logs,
+        "updated_logs": updated_logs,
+        "skipped_existing_logs": skipped_existing_logs,
+        "added_medications": added_meds,
+        "added_users": added_users,
+    }
 
 @app.get("/api/monthly-map")
 def get_monthly_map(
@@ -1085,6 +1149,20 @@ def get_monthly_map(
 @app.post("/api/shift-log")
 def upsert_shift_log(payload: ShiftUpsertPayload, db: Session = Depends(get_db)):
     sector = db.query(Sector).filter_by(code="FARM-CENTRAL").first()
+    if not sector:
+        sector = Sector(code="FARM-CENTRAL", name="Farmácia Satélite / Pronto Socorro")
+        db.add(sector)
+        db.flush()
+
+    med = None
+    if payload.medication_id is not None:
+        med = db.query(Medication).filter_by(id=payload.medication_id).first()
+    if not med and payload.medication_name:
+        clean_name = " ".join(payload.medication_name.strip().upper().split())
+        med = db.query(Medication).filter_by(name=clean_name).first()
+    if not med:
+        raise HTTPException(status_code=404, detail="Medicamento não encontrado no banco central.")
+
     calc = compute_shift_metrics(
         payload.sd_initial_balance,
         payload.sd_dispensed,
@@ -1095,7 +1173,7 @@ def upsert_shift_log(payload: ShiftUpsertPayload, db: Session = Depends(get_db))
 
     existing = db.query(DailyShiftLog).filter_by(
         sector_id=sector.id,
-        medication_id=payload.medication_id,
+        medication_id=med.id,
         log_date=payload.log_date
     ).first()
 
@@ -1114,7 +1192,7 @@ def upsert_shift_log(payload: ShiftUpsertPayload, db: Session = Depends(get_db))
     else:
         existing = DailyShiftLog(
             sector_id=sector.id,
-            medication_id=payload.medication_id,
+            medication_id=med.id,
             log_date=payload.log_date,
             sd_initial_balance=payload.sd_initial_balance,
             sd_dispensed=payload.sd_dispensed,
@@ -1132,7 +1210,7 @@ def upsert_shift_log(payload: ShiftUpsertPayload, db: Session = Depends(get_db))
 
     db.commit()
     db.refresh(existing)
-    return {"status": "saved", "calculation": calc}
+    return {"status": "saved", "medication_id": med.id, "calculation": calc}
 
 @app.delete("/api/shift-logs")
 def clear_shift_logs(
