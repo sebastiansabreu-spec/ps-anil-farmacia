@@ -1212,6 +1212,76 @@ def upsert_shift_log(payload: ShiftUpsertPayload, db: Session = Depends(get_db))
     db.refresh(existing)
     return {"status": "saved", "medication_id": med.id, "calculation": calc}
 
+class BulkShiftUpsertPayload(BaseModel):
+    items: list[ShiftUpsertPayload]
+
+@app.post("/api/shift-logs/bulk")
+def upsert_shift_logs_bulk(payload: BulkShiftUpsertPayload, db: Session = Depends(get_db)):
+    sector = db.query(Sector).filter_by(code="FARM-CENTRAL").first()
+    if not sector:
+        sector = Sector(code="FARM-CENTRAL", name="Farmácia Satélite / Pronto Socorro")
+        db.add(sector)
+        db.flush()
+
+    meds_by_id = {m.id: m for m in db.query(Medication).all()}
+    meds_by_name = {m.name.strip().upper(): m for m in meds_by_id.values()}
+    saved_results = []
+
+    for item in payload.items:
+        med = meds_by_id.get(item.medication_id) if item.medication_id is not None else None
+        if not med and item.medication_name:
+            clean_name = " ".join(item.medication_name.strip().upper().split())
+            med = meds_by_name.get(clean_name)
+        if not med:
+            continue
+
+        calc = compute_shift_metrics(
+            item.sd_initial_balance,
+            item.sd_dispensed,
+            item.sd_leftover,
+            item.sn_dispensed,
+            item.sn_leftover,
+        )
+        existing = db.query(DailyShiftLog).filter_by(
+            sector_id=sector.id,
+            medication_id=med.id,
+            log_date=item.log_date,
+        ).first()
+        if existing:
+            existing.sd_initial_balance = item.sd_initial_balance
+            existing.sd_dispensed = item.sd_dispensed
+            existing.sd_leftover = item.sd_leftover
+            existing.sn_dispensed = item.sn_dispensed
+            existing.sn_leftover = item.sn_leftover
+            existing.excel_formula_used = calc["excel_formula_used"]
+            existing.real_total_used = calc["real_total_used"]
+            existing.has_discrepancy = calc["has_discrepancy"]
+            existing.discrepancy_reason = calc["discrepancy_reason"]
+            existing.notes = item.notes
+            existing.updated_by = item.updated_by
+        else:
+            existing = DailyShiftLog(
+                sector_id=sector.id,
+                medication_id=med.id,
+                log_date=item.log_date,
+                sd_initial_balance=item.sd_initial_balance,
+                sd_dispensed=item.sd_dispensed,
+                sd_leftover=item.sd_leftover,
+                sn_dispensed=item.sn_dispensed,
+                sn_leftover=item.sn_leftover,
+                excel_formula_used=calc["excel_formula_used"],
+                real_total_used=calc["real_total_used"],
+                has_discrepancy=calc["has_discrepancy"],
+                discrepancy_reason=calc["discrepancy_reason"],
+                notes=item.notes,
+                updated_by=item.updated_by,
+            )
+            db.add(existing)
+        saved_results.append({"medication_id": med.id, "log_date": item.log_date.isoformat(), "calculation": calc})
+
+    db.commit()
+    return {"status": "saved", "saved_count": len(saved_results), "results": saved_results}
+
 @app.delete("/api/shift-logs")
 def clear_shift_logs(
     year: Optional[int] = Query(None),

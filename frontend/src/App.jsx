@@ -541,6 +541,10 @@ export default function App() {
   const [migrationBannerMsg, setMigrationBannerMsg] = useState(null);
   const [backupLoading, setBackupLoading] = useState(false);
 
+  // Rascunhos digitados no Fechamento de Plantão (preservados ao salvar outras linhas ou atualizar)
+  const [shiftDrafts, setShiftDrafts] = useState({});
+  const [savingAllDrafts, setSavingAllDrafts] = useState(false);
+
   // Lista de opções de Plantonistas para o seletor na tela principal
   const plantonistaOptions = useMemo(() => {
     const active = (usersList || []).filter((u) => u.active !== false && u.username !== 'central');
@@ -600,8 +604,8 @@ export default function App() {
     }
   };
 
-  const fetchMonthlyMap = async (targetYear = year, targetMonth = month, persistentOverride = null) => {
-    setLoading(true);
+  const fetchMonthlyMap = async (targetYear = year, targetMonth = month, persistentOverride = null, silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const isCloud = persistentOverride !== null ? persistentOverride : isPersistentDbRef.current;
       const res = await fetch(`${API_URL}/api/monthly-map?year=${targetYear}&month=${targetMonth}`);
@@ -629,7 +633,7 @@ export default function App() {
         if (fallbackMap) setMapData(fallbackMap);
       }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -722,11 +726,11 @@ export default function App() {
     fetchMonthlyMap(year, month, cloudStatus.isPersistentDb);
   }, [year, month]);
 
-  // Atualiza automaticamente do banco central ao voltar para a aba em outros computadores
+  // Atualiza automaticamente do banco central ao voltar para a aba (modo silencioso para não apagar rascunhos)
   useEffect(() => {
     const onFocus = () => {
       if (isPersistentDbRef.current) {
-        fetchMonthlyMap(year, month, true);
+        fetchMonthlyMap(year, month, true, true);
         fetchSettingsData(true);
       }
     };
@@ -1017,19 +1021,133 @@ export default function App() {
     };
   }, [mapData, dailyTotals]);
 
+  const getShiftDraftKey = (medId, d = selectedDay, y = year, m = month) => `${y}-${m}-${d}-${medId}`;
+
+  const handleShiftDraftChange = (medId, field, rawValue, savedDayObj) => {
+    const key = getShiftDraftKey(medId);
+    const base = {
+      sd_dispensed: savedDayObj?.sd_dispensed ?? 0,
+      sd_leftover: savedDayObj?.sd_leftover ?? '',
+      sn_dispensed: savedDayObj?.sn_dispensed ?? 0,
+      sn_leftover: savedDayObj?.sn_leftover ?? '',
+    };
+    setShiftDrafts((prev) => {
+      const current = prev[key] || base;
+      const updated = { ...current, [field]: rawValue };
+      const matchesSaved =
+        String(updated.sd_dispensed ?? 0) === String(base.sd_dispensed ?? 0) &&
+        String(updated.sd_leftover ?? '') === String(base.sd_leftover ?? '') &&
+        String(updated.sn_dispensed ?? 0) === String(base.sn_dispensed ?? 0) &&
+        String(updated.sn_leftover ?? '') === String(base.sn_leftover ?? '');
+      if (matchesSaved) {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      return { ...prev, [key]: updated };
+    });
+  };
+
+  const applySavedEntriesToMapState = (prevMap, targetDay, entries) => {
+    if (!prevMap?.medications) return prevMap;
+    const byMedId = new Map(entries.map((e) => [e.medication_id, e]));
+    const daysInMonth = prevMap.days_in_month || 31;
+    let totalSaasMonth = 0;
+    let totalExcelMonth = 0;
+    const discrepancyList = [];
+
+    const nextMeds = prevMap.medications.map((m) => {
+      const patch = byMedId.get(m.medication_id);
+      const nextDays = patch
+        ? { ...m.days, [String(targetDay)]: patch.dayRecord }
+        : m.days;
+
+      let saasSum = 0;
+      let excelSum = 0;
+      let sdSum = 0;
+      let snSum = 0;
+      for (let d = 1; d <= daysInMonth; d++) {
+        const info = nextDays[String(d)];
+        if (info) {
+          saasSum += Number(info.real_used || 0);
+          excelSum += Number(info.excel_used || 0);
+          sdSum += Number(info.sd_dispensed || 0);
+          snSum += Number(info.sn_dispensed || 0);
+          if (info.has_discrepancy) {
+            discrepancyList.push({
+              medication_id: m.medication_id,
+              medication_name: m.name,
+              is_high_alert: m.is_high_alert,
+              day: d,
+              date: `${prevMap.year}-${String(prevMap.month).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+              sd_dispensed: info.sd_dispensed,
+              sd_leftover: info.sd_leftover,
+              sn_dispensed: info.sn_dispensed,
+              sn_leftover: info.sn_leftover,
+              excel_used: info.excel_used,
+              real_used: info.real_used,
+              reason: info.discrepancy_reason,
+            });
+          }
+        }
+      }
+      totalSaasMonth += saasSum;
+      totalExcelMonth += excelSum;
+
+      return {
+        ...m,
+        days: nextDays,
+        monthly_saas_total: saasSum,
+        monthly_excel_total: excelSum,
+        monthly_sd_dispensed: sdSum,
+        monthly_sn_dispensed: snSum,
+      };
+    });
+
+    return {
+      ...prevMap,
+      summary: {
+        total_saas_used: totalSaasMonth,
+        total_excel_used: totalExcelMonth,
+        active_medications: nextMeds.filter((r) => r.monthly_saas_total > 0 || r.monthly_excel_total > 0).length,
+        discrepancies_count: discrepancyList.length,
+      },
+      discrepancies: discrepancyList,
+      medications: nextMeds,
+    };
+  };
+
+  const pendingDraftsForCurrentDay = useMemo(() => {
+    const prefix = `${year}-${month}-${selectedDay}-`;
+    const list = [];
+    Object.entries(shiftDrafts).forEach(([k, val]) => {
+      if (k.startsWith(prefix)) {
+        const medId = Number(k.slice(prefix.length));
+        if (!Number.isNaN(medId)) list.push({ key: k, medication_id: medId, draft: val });
+      }
+    });
+    return list;
+  }, [shiftDrafts, year, month, selectedDay]);
+
+  const savedCountForCurrentDay = useMemo(() => {
+    if (!mapData?.medications) return 0;
+    return mapData.medications.filter((m) => Boolean(m.days?.[String(selectedDay)])).length;
+  }, [mapData, selectedDay]);
+
   const handleSaveCell = async (medId, dayObj) => {
     setSavingId(medId);
     try {
       const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(selectedDay).padStart(2, '0')}`;
       const sdInitVal = Number(dayObj.sd_initial || 0);
       const sdDispVal = Number(dayObj.sd_dispensed || 0);
-      const sdLeftVal = dayObj.sd_leftover === '' || dayObj.sd_leftover === null ? null : Number(dayObj.sd_leftover);
+      const sdLeftVal = dayObj.sd_leftover === '' || dayObj.sd_leftover === null || dayObj.sd_leftover === undefined ? null : Number(dayObj.sd_leftover);
       const snDispVal = Number(dayObj.sn_dispensed || 0);
-      const snLeftVal = dayObj.sn_leftover === '' || dayObj.sn_leftover === null ? null : Number(dayObj.sn_leftover);
+      const snLeftVal = dayObj.sn_leftover === '' || dayObj.sn_leftover === null || dayObj.sn_leftover === undefined ? null : Number(dayObj.sn_leftover);
 
       const medRow = mapData?.medications?.find((m) => m.medication_id === medId);
+      const localCalc = computeShiftMetricsClient(sdInitVal, sdDispVal, sdLeftVal, snDispVal, snLeftVal);
+
       if (!isPersistentDbRef.current && medRow) {
-        const calc = computeShiftMetricsClient(sdInitVal, sdDispVal, sdLeftVal, snDispVal, snLeftVal);
         mergeIncomingSnapshot(
           {
             medications: [],
@@ -1042,10 +1160,10 @@ export default function App() {
                 sd_leftover: sdLeftVal,
                 sn_dispensed: snDispVal,
                 sn_leftover: snLeftVal,
-                excel_formula_used: calc.excel_formula_used,
-                real_total_used: calc.real_total_used,
-                has_discrepancy: calc.has_discrepancy,
-                discrepancy_reason: calc.discrepancy_reason,
+                excel_formula_used: localCalc.excel_formula_used,
+                real_total_used: localCalc.real_total_used,
+                has_discrepancy: localCalc.has_discrepancy,
+                discrepancy_reason: localCalc.discrepancy_reason,
                 updated_by: selectedPlantonistaForDay,
               },
             ],
@@ -1075,7 +1193,36 @@ export default function App() {
         window.alert(`Erro ao salvar no Banco Central: ${errData.detail || 'Verifique a conexão com a internet e tente novamente.'}`);
         return;
       }
-      await fetchMonthlyMap(year, month);
+      const respData = res.ok ? await res.json().catch(() => ({})) : {};
+      const calc = respData.calculation || localCalc;
+
+      // Atualiza apenas a linha salva no estado sem recarregar a página e sem apagar o que foi digitado nas outras linhas!
+      setMapData((prev) =>
+        applySavedEntriesToMapState(prev, selectedDay, [
+          {
+            medication_id: medId,
+            dayRecord: {
+              sd_initial: sdInitVal,
+              sd_dispensed: sdDispVal,
+              sd_leftover: sdLeftVal,
+              sn_dispensed: snDispVal,
+              sn_leftover: snLeftVal,
+              excel_used: calc.excel_formula_used,
+              real_used: calc.real_total_used,
+              has_discrepancy: calc.has_discrepancy,
+              discrepancy_reason: calc.discrepancy_reason,
+            },
+          },
+        ])
+      );
+
+      const savedKey = getShiftDraftKey(medId);
+      setShiftDrafts((prev) => {
+        if (!prev[savedKey]) return prev;
+        const next = { ...prev };
+        delete next[savedKey];
+        return next;
+      });
     } catch (err) {
       console.error('Erro ao salvar lançamento:', err);
       if (isPersistentDbRef.current) {
@@ -1083,6 +1230,98 @@ export default function App() {
       }
     } finally {
       setSavingId(null);
+    }
+  };
+
+  const handleSaveAllDraftsForDay = async () => {
+    if (pendingDraftsForCurrentDay.length === 0) return;
+    setSavingAllDrafts(true);
+    try {
+      const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(selectedDay).padStart(2, '0')}`;
+      const itemsPayload = [];
+      const mapEntries = [];
+      const localLogs = [];
+
+      pendingDraftsForCurrentDay.forEach(({ medication_id, draft }) => {
+        const medRow = mapData?.medications?.find((m) => m.medication_id === medication_id);
+        const sdInitVal = Number(draft.sd_initial || 0);
+        const sdDispVal = Number(draft.sd_dispensed || 0);
+        const sdLeftVal = draft.sd_leftover === '' || draft.sd_leftover === null || draft.sd_leftover === undefined ? null : Number(draft.sd_leftover);
+        const snDispVal = Number(draft.sn_dispensed || 0);
+        const snLeftVal = draft.sn_leftover === '' || draft.sn_leftover === null || draft.sn_leftover === undefined ? null : Number(draft.sn_leftover);
+        const calc = computeShiftMetricsClient(sdInitVal, sdDispVal, sdLeftVal, snDispVal, snLeftVal);
+
+        itemsPayload.push({
+          medication_id,
+          medication_name: medRow?.name || null,
+          log_date: dateStr,
+          sd_initial_balance: sdInitVal,
+          sd_dispensed: sdDispVal,
+          sd_leftover: sdLeftVal,
+          sn_dispensed: snDispVal,
+          sn_leftover: snLeftVal,
+          updated_by: selectedPlantonistaForDay,
+        });
+        mapEntries.push({
+          medication_id,
+          dayRecord: {
+            sd_initial: sdInitVal,
+            sd_dispensed: sdDispVal,
+            sd_leftover: sdLeftVal,
+            sn_dispensed: snDispVal,
+            sn_leftover: snLeftVal,
+            excel_used: calc.excel_formula_used,
+            real_used: calc.real_total_used,
+            has_discrepancy: calc.has_discrepancy,
+            discrepancy_reason: calc.discrepancy_reason,
+          },
+        });
+        if (medRow) {
+          localLogs.push({
+            medication_name: medRow.name,
+            log_date: dateStr,
+            sd_initial_balance: sdInitVal,
+            sd_dispensed: sdDispVal,
+            sd_leftover: sdLeftVal,
+            sn_dispensed: snDispVal,
+            sn_leftover: snLeftVal,
+            excel_formula_used: calc.excel_formula_used,
+            real_total_used: calc.real_total_used,
+            has_discrepancy: calc.has_discrepancy,
+            discrepancy_reason: calc.discrepancy_reason,
+            updated_by: selectedPlantonistaForDay,
+          });
+        }
+      });
+
+      if (!isPersistentDbRef.current && localLogs.length > 0) {
+        mergeIncomingSnapshot({ medications: [], logs: localLogs }, year, month);
+      }
+
+      const res = await fetch(`${API_URL}/api/shift-logs/bulk`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: itemsPayload }),
+      });
+
+      if (!res.ok && isPersistentDbRef.current) {
+        const errData = await res.json().catch(() => ({}));
+        window.alert(`Erro ao salvar em lote no Banco Central: ${errData.detail || 'Tente novamente.'}`);
+        return;
+      }
+
+      setMapData((prev) => applySavedEntriesToMapState(prev, selectedDay, mapEntries));
+      const clearedKeys = new Set(pendingDraftsForCurrentDay.map((p) => p.key));
+      setShiftDrafts((prev) => {
+        const next = { ...prev };
+        clearedKeys.forEach((k) => delete next[k]);
+        return next;
+      });
+    } catch (err) {
+      console.error('Erro ao salvar em lote:', err);
+      window.alert('Falha de rede ao salvar as linhas alteradas. Seus dados digitados permanecem na tela — tente novamente.');
+    } finally {
+      setSavingAllDrafts(false);
     }
   };
 
@@ -2680,6 +2919,41 @@ export default function App() {
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-4 py-2.5 shadow-sm">
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <span className="font-bold text-slate-700">
+                  Dia {selectedDay}: <span className="text-sky-700">{savedCountForCurrentDay} salvo(s)</span>
+                </span>
+                <span className="text-slate-300">|</span>
+                <span className="inline-flex items-center gap-1.5 text-slate-600">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 inline-block"/>
+                  Salvar (não lançado)
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-amber-800 font-medium">
+                  <span className="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block"/>
+                  Salvar* (digitado, pendente)
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-sky-800 font-medium">
+                  <span className="w-2.5 h-2.5 rounded-full bg-sky-600 inline-block"/>
+                  ✓ Salvo (gravado no banco)
+                </span>
+              </div>
+
+              {pendingDraftsForCurrentDay.length > 0 && (
+                <button
+                  type="button"
+                  disabled={savingAllDrafts}
+                  onClick={handleSaveAllDraftsForDay}
+                  className="flex items-center gap-1.5 bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white px-4 py-1.5 rounded-lg text-xs font-bold shadow-sm transition"
+                >
+                  <CheckCircle2 className="w-4 h-4"/>
+                  {savingAllDrafts
+                    ? 'Salvando todas...'
+                    : `Salvar Todas as ${pendingDraftsForCurrentDay.length} Linha(s) Alteradas`}
+                </button>
+              )}
+            </div>
+
             <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
               <table className="w-full text-left text-sm">
                 <thead className="bg-slate-100 text-xs uppercase text-slate-600 border-b border-slate-200">
@@ -2700,8 +2974,10 @@ export default function App() {
                       key={med.medication_id}
                       med={med}
                       day={selectedDay}
+                      draft={shiftDrafts[getShiftDraftKey(med.medication_id)]}
+                      onDraftChange={handleShiftDraftChange}
                       onSave={handleSaveCell}
-                      isSaving={savingId === med.medication_id}
+                      isSaving={savingId === med.medication_id || (savingAllDrafts && Boolean(shiftDrafts[getShiftDraftKey(med.medication_id)]))}
                     />
                   ))}
                 </tbody>
@@ -3480,23 +3756,37 @@ export default function App() {
   );
 }
 
-function ShiftRow({ med, day, onSave, isSaving }) {
-  const dayData = med.days[String(day)] || {};
-  const [sdDisp, setSdDisp] = useState(dayData.sd_dispensed ?? 0);
-  const [sdLeft, setSdLeft] = useState(dayData.sd_leftover ?? '');
-  const [snDisp, setSnDisp] = useState(dayData.sn_dispensed ?? 0);
-  const [snLeft, setSnLeft] = useState(dayData.sn_leftover ?? '');
+function ShiftRow({ med, day, draft, onDraftChange, onSave, isSaving }) {
+  const savedDayData = med.days[String(day)] || null;
+  const hasSavedRecord = Boolean(savedDayData);
+  const isDirty = Boolean(draft);
 
-  useEffect(() => {
-    const d = med.days[String(day)] || {};
-    setSdDisp(d.sd_dispensed ?? 0);
-    setSdLeft(d.sd_leftover ?? '');
-    setSnDisp(d.sn_dispensed ?? 0);
-    setSnLeft(d.sn_leftover ?? '');
-  }, [med, day]);
+  const sdDisp = isDirty ? draft.sd_dispensed : (savedDayData?.sd_dispensed ?? 0);
+  const sdLeft = isDirty ? draft.sd_leftover : (savedDayData?.sd_leftover ?? '');
+  const snDisp = isDirty ? draft.sn_dispensed : (savedDayData?.sn_dispensed ?? 0);
+  const snLeft = isDirty ? draft.sn_leftover : (savedDayData?.sn_leftover ?? '');
+
+  const previewCalc = isDirty
+    ? computeShiftMetricsClient(savedDayData?.sd_initial ?? 0, sdDisp, sdLeft, snDisp, snLeft)
+    : null;
+
+  const displayExcel = isDirty ? previewCalc.excel_formula_used : (savedDayData?.excel_used ?? 0);
+  const displayReal = isDirty ? previewCalc.real_total_used : (savedDayData?.real_used ?? 0);
+
+  const rowBg = isDirty
+    ? 'bg-amber-50/70 hover:bg-amber-50'
+    : hasSavedRecord
+    ? 'bg-sky-50/40 hover:bg-sky-50/70'
+    : 'hover:bg-slate-50';
+
+  const inputBorder = isDirty
+    ? 'border-amber-400 bg-white'
+    : hasSavedRecord
+    ? 'border-sky-300 bg-white'
+    : 'border-slate-300 bg-white';
 
   return (
-    <tr className="hover:bg-slate-50">
+    <tr className={`transition-colors ${rowBg}`}>
       <td className="p-3 font-medium text-slate-900">
         {med.name}
         {med.is_high_alert && (
@@ -3507,8 +3797,8 @@ function ShiftRow({ med, day, onSave, isSaving }) {
         <input
           type="number"
           value={sdDisp}
-          onChange={(e) => setSdDisp(e.target.value)}
-          className="w-20 bg-white border border-slate-300 rounded px-2 py-1 text-center text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          onChange={(e) => onDraftChange(med.medication_id, 'sd_dispensed', e.target.value, savedDayData)}
+          className={`w-20 border rounded px-2 py-1 text-center text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 ${inputBorder}`}
         />
       </td>
       <td className="p-2 text-center">
@@ -3516,16 +3806,16 @@ function ShiftRow({ med, day, onSave, isSaving }) {
           type="number"
           placeholder="-"
           value={sdLeft}
-          onChange={(e) => setSdLeft(e.target.value)}
-          className="w-20 bg-white border border-slate-300 rounded px-2 py-1 text-center text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          onChange={(e) => onDraftChange(med.medication_id, 'sd_leftover', e.target.value, savedDayData)}
+          className={`w-20 border rounded px-2 py-1 text-center text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 ${inputBorder}`}
         />
       </td>
       <td className="p-2 text-center">
         <input
           type="number"
           value={snDisp}
-          onChange={(e) => setSnDisp(e.target.value)}
-          className="w-20 bg-white border border-slate-300 rounded px-2 py-1 text-center text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          onChange={(e) => onDraftChange(med.medication_id, 'sn_dispensed', e.target.value, savedDayData)}
+          className={`w-20 border rounded px-2 py-1 text-center text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 ${inputBorder}`}
         />
       </td>
       <td className="p-2 text-center">
@@ -3533,14 +3823,17 @@ function ShiftRow({ med, day, onSave, isSaving }) {
           type="number"
           placeholder="-"
           value={snLeft}
-          onChange={(e) => setSnLeft(e.target.value)}
-          className="w-20 bg-white border border-slate-300 rounded px-2 py-1 text-center text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          onChange={(e) => onDraftChange(med.medication_id, 'sn_leftover', e.target.value, savedDayData)}
+          className={`w-20 border rounded px-2 py-1 text-center text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 ${inputBorder}`}
         />
       </td>
-      <td className="p-3 text-center text-slate-500">{dayData.excel_used ?? 0}</td>
-      <td className="p-3 text-center font-bold text-emerald-700">{dayData.real_used ?? 0}</td>
+      <td className="p-3 text-center text-slate-500">{displayExcel}</td>
+      <td className={`p-3 text-center font-bold ${isDirty ? 'text-amber-700 italic' : 'text-emerald-700'}`}>
+        {displayReal}
+      </td>
       <td className="p-2 text-center">
         <button
+          type="button"
           onClick={() =>
             onSave(med.medication_id, {
               sd_dispensed: sdDisp,
@@ -3550,9 +3843,28 @@ function ShiftRow({ med, day, onSave, isSaving }) {
             })
           }
           disabled={isSaving}
-          className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 rounded text-xs font-medium text-white shadow-sm"
+          className={`inline-flex items-center justify-center gap-1 min-w-[84px] px-3 py-1 rounded text-xs font-bold shadow-sm transition ${
+            isSaving
+              ? 'bg-slate-400 text-white cursor-wait'
+              : isDirty
+              ? 'bg-amber-500 hover:bg-amber-600 text-white ring-2 ring-amber-200'
+              : hasSavedRecord
+              ? 'bg-sky-600 hover:bg-sky-700 text-white'
+              : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+          }`}
         >
-          {isSaving ? '...' : 'Salvar'}
+          {isSaving ? (
+            'Salvando...'
+          ) : isDirty ? (
+            'Salvar*'
+          ) : hasSavedRecord ? (
+            <>
+              <CheckCircle2 className="w-3.5 h-3.5"/>
+              Salvo
+            </>
+          ) : (
+            'Salvar'
+          )}
         </button>
       </td>
     </tr>
